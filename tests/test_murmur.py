@@ -468,6 +468,7 @@ def _file_daemon(tmp_path, monkeypatch, engine=None):
     cfg = Config(transcript_log=False, replacements=(("copy dock", "copy doc"),))
     d = _Daemon(cfg, socket_path=None)
     d.engine = engine or _FakeEngine()
+    d._set(model_loaded=True)
     return d
 
 
@@ -491,6 +492,45 @@ def test_transcribe_file_never_injects_or_records(tmp_path, monkeypatch):
     d.recorder = None  # any touch of the recorder would raise
     assert d._transcribe_file(_wav(tmp_path / "t.wav"))["ok"]
     assert d.status().state == "starting" and d.status().takes == 0
+
+
+def test_transcribe_is_refused_at_once_while_the_model_loads(tmp_path, monkeypatch):
+    d = _file_daemon(tmp_path, monkeypatch)
+    d._set(model_loaded=False)
+    reply = d._handle(f"transcribe {_wav(tmp_path / 't.wav')}")
+    assert reply == {"ok": False, "error": "model not loaded"}
+    assert d._commands.empty()
+
+
+def test_a_waiting_transcribe_does_not_block_other_commands(tmp_path, monkeypatch):
+    # Nothing runs the controller, so the transcribe request waits. A status
+    # request sent after it must still be answered straight away.
+    monkeypatch.setattr(daemon_mod, "runtime_dir", lambda: tmp_path)
+    sock = tmp_path / "m.sock"
+    d = _Daemon(Config(transcript_log=False), socket_path=sock)
+    d.engine = _FakeEngine()
+    d._set(model_loaded=True)
+    t = threading.Thread(target=d._serve, daemon=True)
+    t.start()
+    for _ in range(100):
+        if sock.exists():
+            break
+        threading.Event().wait(0.02)
+    waiting = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    waiting.connect(str(sock))
+    waiting.sendall(f"transcribe {_wav(tmp_path / 't.wav')}".encode())
+    try:
+        reply = daemon_mod.send("status", socket_path=sock, timeout=2.0)
+        assert reply.get("ok") is True
+        # Let the waiting request finish as the controller would.
+        job = d._commands.get(timeout=2)
+        job.reply.update(d._transcribe_file(job.path))
+        job.done.set()
+        assert json.loads(waiting.recv(65536).decode())["ok"] is True
+    finally:
+        waiting.close()
+        d._shutdown.set()
+        t.join(timeout=3)
 
 
 def test_transcribe_rejects_paths_outside_the_runtime_dir(tmp_path, monkeypatch):

@@ -306,20 +306,39 @@ class Daemon:
                 continue
             except OSError:
                 break
-            with conn:
-                try:
-                    raw = conn.recv(4096).decode().strip()
-                    reply = self._handle(raw)
-                    conn.sendall((json.dumps(reply) + "\n").encode())
-                except Exception as exc:
-                    log(f"socket error: {exc}")
+            try:
+                raw = conn.recv(4096).decode().strip()
+            except Exception as exc:
+                log(f"socket error: {exc}")
+                conn.close()
+                continue
+            if raw.lower().startswith("transcribe "):
+                # A decode can take seconds. Wait for it on a thread of its
+                # own, so the shortcut's toggle is never stuck behind it.
+                threading.Thread(
+                    target=self._answer, args=(conn, raw), name="murmur-file", daemon=True
+                ).start()
+            else:
+                self._answer(conn, raw)
         srv.close()
         self.socket_path.unlink(missing_ok=True)
+
+    def _answer(self, conn: socket.socket, raw: str) -> None:
+        """Handle one request and reply on its connection."""
+        with conn:
+            try:
+                reply = self._handle(raw)
+                conn.sendall((json.dumps(reply) + "\n").encode())
+            except Exception as exc:
+                log(f"socket error: {exc}")
 
     def _handle(self, raw: str) -> dict:
         raw = (raw or "").strip()
         if raw.lower().startswith("transcribe "):
             # The path keeps its case; everything else is lowercased below.
+            if not self.status().model_loaded:
+                # Still loading: say so now and do not hold the caller.
+                return {"ok": False, "error": "model not loaded"}
             try:
                 path = self._check_file(raw[len("transcribe "):].strip())
             except ValueError as exc:
