@@ -29,7 +29,7 @@ from .capture import Recorder
 from .config import Config, SOCKET_PATH
 from .inject import InjectionError, inject
 from .history import record
-from .postprocess import clean
+from .postprocess import clean, compile_replacements
 
 
 @dataclass(frozen=True)
@@ -66,6 +66,9 @@ class Daemon:
         # Set when the current take was started by `dry`: transcribe and report,
         # but do not inject. Only ever touched by the controller thread.
         self._dry = False
+        # Compiled once: the config is read once, and a take should not pay for
+        # recompiling forty patterns.
+        self._replacements = compile_replacements(cfg.replacements, warn=log)
         self._shutdown = threading.Event()
         # Distinguishes "gave up during startup" from "asked to stop". systemd
         # only retries a non-zero exit, so the two must not look alike.
@@ -174,7 +177,7 @@ class Daemon:
             log(f"transcribe failed: {exc}")
             return
         raw = text
-        text = clean(text, self.cfg.strip_fillers)
+        text = clean(text, self.cfg.strip_fillers, self._replacements)
         latency = int((time.perf_counter() - t0) * 1000)
 
         if self.cfg.transcript_log:

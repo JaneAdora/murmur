@@ -5,9 +5,11 @@ Backends, in order of preference:
   wtype      zwp_virtual_keyboard_v1. Types the text as key events. Confirmed
              available on this cosmic-comp build. Does not touch the clipboard.
              Needs a small inter-keystroke delay to be reliable; see below.
-  clipboard  wl-copy plus a synthesised ctrl+v. Fast for long text, but it
-             clobbers the clipboard, which fights Jane's clipboard-picker.
-             Only used if explicitly configured.
+  clipboard  wl-copy plus a synthesised ctrl+v. No character goes through
+             wtype's keymap, so it cannot lose punctuation the way wtype does
+             (see below). It restores the previous clipboard text afterwards,
+             but the take still passes through the clipboard, and ctrl+v does
+             not paste in most terminals. Only used if explicitly configured.
 
 wtype defaults to no gap at all between key events, which is fast and, on this
 machine, lossy. Capitals are three events rather than one, press shift, tap the
@@ -28,6 +30,11 @@ from __future__ import annotations
 
 import shutil
 import subprocess
+import time
+
+# How long the focused app gets to read the clipboard before the previous
+# contents go back. Too short and the paste picks up the restored text.
+CLIPBOARD_RESTORE_DELAY_S = 0.3
 
 
 class InjectionError(RuntimeError):
@@ -62,8 +69,31 @@ def inject_wtype(text: str, delay_ms: int = 0) -> None:
 def inject_clipboard(text: str, delay_ms: int = 0) -> None:
     # The delay is irrelevant here: the text arrives via the clipboard and the
     # only keystrokes are the four events of ctrl+v.
+    #
+    # The previous clipboard text is put back afterwards, so a take no longer
+    # costs whatever was copied. Only text is saved: if the clipboard held an
+    # image or nothing readable, it is left holding the take.
+    previous = _clipboard_text()
     _run(["wl-copy", "--"], stdin=text)
     _run(["wtype", "-M", "ctrl", "-P", "v", "-p", "v", "-m", "ctrl"])
+    if previous is not None:
+        time.sleep(CLIPBOARD_RESTORE_DELAY_S)
+        _run(["wl-copy", "--"], stdin=previous)
+
+
+def _clipboard_text() -> str | None:
+    """Current clipboard as text, or None if it is empty or not text."""
+    try:
+        proc = subprocess.run(["wl-paste", "--no-newline", "--type", "text"],
+                              capture_output=True, timeout=5)
+    except (FileNotFoundError, subprocess.TimeoutExpired):
+        return None
+    if proc.returncode != 0:
+        return None
+    try:
+        return proc.stdout.decode()
+    except UnicodeDecodeError:
+        return None
 
 
 BACKENDS = {
@@ -104,7 +134,7 @@ def available(backend: str) -> tuple[bool, str]:
     """Whether a backend's binaries exist. Used by `murmur doctor`."""
     if backend == "none":
         return True, "no-op"
-    needed = {"wtype": ["wtype"], "clipboard": ["wl-copy", "wtype"]}.get(backend, [])
+    needed = {"wtype": ["wtype"], "clipboard": ["wl-copy", "wl-paste", "wtype"]}.get(backend, [])
     missing = [b for b in needed if shutil.which(b) is None]
     if missing:
         return False, f"missing: {', '.join(missing)}"

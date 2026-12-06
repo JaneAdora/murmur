@@ -13,6 +13,9 @@
     transcript_log = true    # append every take to ~/.local/share/murmur/takes.jsonl
     log_text = true          # include take text in the journal
 
+    [replacements]           # regex = replacement, applied in order after filler
+    '\\b[Cc]odecs?\\b' = 'Codex'   # stripping. Fixes names the model mishears.
+
 Parsed once at daemon start. Deliberately not re-read per call: a config that
 changes underneath a running session gives you incoherent behaviour for no
 benefit, and this daemon is cheap to restart.
@@ -53,6 +56,8 @@ class Config:
     inject_delay_ms: int = 2
     transcript_log: bool = True
     log_text: bool = True
+    # Ordered (pattern, replacement) pairs from the [replacements] table.
+    replacements: tuple = ()
 
     # Capture is fixed at what the ASR model expects. Exposed as constants
     # rather than config because changing them silently breaks recognition.
@@ -76,4 +81,13 @@ class Config:
         unknown = set(raw) - known
         if unknown:
             print(f"murmur: unknown config keys ignored: {sorted(unknown)}", flush=True)
-        return cls(**{k: v for k, v in raw.items() if k in known})
+        values = {k: v for k, v in raw.items() if k in known}
+        table = values.get("replacements")
+        if table is not None:
+            if isinstance(table, dict):
+                # tomllib keeps table order, and rule order matters.
+                values["replacements"] = tuple((str(k), str(v)) for k, v in table.items())
+            else:
+                print("murmur: [replacements] must be a table; ignored", flush=True)
+                values["replacements"] = ()
+        return cls(**values)

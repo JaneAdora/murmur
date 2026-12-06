@@ -58,9 +58,42 @@ def _recapitalise(text: str) -> str:
     return "".join(out)
 
 
-def clean(text: str, strip_filler_words: bool = True) -> str:
+def compile_replacements(rules, warn=print) -> tuple:
+    """Turn (pattern, replacement) pairs into compiled rules, in order.
+
+    A pattern that does not compile is reported and skipped, so one typo in the
+    config costs one rule rather than the whole map.
+    """
+    out = []
+    for pattern, repl in rules or ():
+        try:
+            out.append((re.compile(pattern), repl))
+        except re.error as exc:
+            warn(f"murmur: skipping bad replacement {pattern!r}: {exc}")
+    return tuple(out)
+
+
+def apply_replacements(text: str, compiled) -> str:
+    """Fix known mis-hearings. Rules run in order, so a later rule can rely on
+    an earlier one ("Y Brightwell" is only fixable once "Bright Well" is).
+
+    Case-sensitive on purpose: most of these are proper nouns, and the wrong
+    form is often a real word in another case.
+    """
+    for pattern, repl in compiled or ():
+        try:
+            text = pattern.sub(repl, text)
+        except (re.error, IndexError):
+            # A replacement naming a group the pattern lacks. Skip the rule.
+            continue
+    return text
+
+
+def clean(text: str, strip_filler_words: bool = True, replacements=()) -> str:
     """The full post-processing pass applied to every take."""
     text = (text or "").strip()
     if strip_filler_words:
         text = strip_fillers(text)
+    if replacements and text:
+        text = apply_replacements(text, replacements)
     return text

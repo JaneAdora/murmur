@@ -403,3 +403,41 @@ def test_delay_is_configurable(tmp_path):
     p = tmp_path / "config.toml"
     p.write_text("inject_delay_ms = 8\n")
     assert Config.load(p).inject_delay_ms == 8
+
+
+# ---------- replacement map ----------
+
+from murmur.postprocess import apply_replacements, compile_replacements
+
+
+def test_replacements_fix_misheard_names_in_order():
+    rules = compile_replacements([
+        (r"\b[Bb]right ?[Ww]ell\b", "Brightwell"),
+        (r"\bY (?=Brightwell\b)", "Why "),
+    ])
+    assert apply_replacements("the Y Bright Well section", rules) == "the Why Brightwell section"
+
+
+def test_replacements_respect_word_boundaries_and_case():
+    rules = compile_replacements([(r"\b[Cc]odecs?\b", "Codex")])
+    assert apply_replacements("ask codecs about video codecsx", rules) == "ask Codex about video codecsx"
+
+
+def test_bad_pattern_is_skipped_not_fatal():
+    seen = []
+    rules = compile_replacements([("(unclosed", "x"), ("dock", "doc")], warn=seen.append)
+    assert len(rules) == 1 and seen
+    assert apply_replacements("copy dock", rules) == "copy doc"
+
+
+def test_clean_applies_replacements_after_fillers():
+    rules = compile_replacements([("copy dock", "copy doc")])
+    assert clean("Um, check the copy dock.", True, rules) == "Check the copy doc."
+
+
+def test_config_reads_replacements_in_order(tmp_path):
+    p = tmp_path / "c.toml"
+    p.write_text("silence_timeout = 2.5\n[replacements]\n'b' = '1'\n'a' = '2'\n")
+    cfg = Config.load(p)
+    assert cfg.silence_timeout == 2.5
+    assert cfg.replacements == (("b", "1"), ("a", "2"))
