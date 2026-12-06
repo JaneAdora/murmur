@@ -441,3 +441,112 @@ def test_config_reads_replacements_in_order(tmp_path):
     cfg = Config.load(p)
     assert cfg.silence_timeout == 2.5
     assert cfg.replacements == (("b", "1"), ("a", "2"))
+
+
+# ---------- transcribe a file ----------
+
+import soundfile as sf
+
+from murmur import daemon as daemon_mod
+from murmur.daemon import Daemon as _Daemon, FileJob
+
+
+class _FakeEngine:
+    loaded = True
+
+    def __init__(self, text="um check the copy dock"):
+        self.text = text
+        self.seen = None
+
+    def transcribe(self, audio, rate=16_000):
+        self.seen = (len(audio), rate)
+        return self.text
+
+
+def _file_daemon(tmp_path, monkeypatch, engine=None):
+    monkeypatch.setattr(daemon_mod, "runtime_dir", lambda: tmp_path)
+    cfg = Config(transcript_log=False, replacements=(("copy dock", "copy doc"),))
+    d = _Daemon(cfg, socket_path=None)
+    d.engine = engine or _FakeEngine()
+    return d
+
+
+def _wav(path, seconds=0.5, rate=16_000, channels=1):
+    sf.write(str(path), np.zeros((int(seconds * rate), channels), dtype=np.float32), rate)
+    return path
+
+
+def test_transcribe_file_decodes_and_cleans(tmp_path, monkeypatch):
+    d = _file_daemon(tmp_path, monkeypatch)
+    out = d._transcribe_file(_wav(tmp_path / "t.wav", channels=2))
+    assert out["ok"] and out["text"] == "Check the copy doc"
+    assert out["audio_s"] == 0.5
+    # Stereo is mixed down to one channel before the decode.
+    assert d.engine.seen == (8000, 16_000)
+
+
+def test_transcribe_file_never_injects_or_records(tmp_path, monkeypatch):
+    d = _file_daemon(tmp_path, monkeypatch)
+    monkeypatch.setattr(daemon_mod, "inject", lambda *a, **k: pytest.fail("injected"))
+    d.recorder = None  # any touch of the recorder would raise
+    assert d._transcribe_file(_wav(tmp_path / "t.wav"))["ok"]
+    assert d.status().state == "starting" and d.status().takes == 0
+
+
+def test_transcribe_rejects_paths_outside_the_runtime_dir(tmp_path, monkeypatch):
+    inside = tmp_path / "run"
+    inside.mkdir()
+    d = _file_daemon(inside, monkeypatch)
+    outside = _wav(tmp_path / "out.wav")
+    (inside / "link.wav").symlink_to(outside)
+    for bad in (str(outside), str(inside / "link.wav"), "rel.wav", "", str(inside),
+                str(inside / "missing.wav"), str(inside / ".." / "out.wav")):
+        reply = d._handle(f"transcribe {bad}")
+        assert reply["ok"] is False, bad
+    assert d._commands.empty()
+
+
+def test_transcribe_rejects_oversized_file(tmp_path, monkeypatch):
+    d = _file_daemon(tmp_path, monkeypatch)
+    monkeypatch.setattr(daemon_mod, "MAX_FILE_BYTES", 100)
+    assert d._handle(f"transcribe {_wav(tmp_path / 'big.wav')}")["ok"] is False
+
+
+def test_transcribe_handle_waits_for_the_controller(tmp_path, monkeypatch):
+    d = _file_daemon(tmp_path, monkeypatch)
+    path = _wav(tmp_path / "Take.wav")  # case in the path must survive
+
+    def controller():
+        job = d._commands.get(timeout=5)
+        assert isinstance(job, FileJob) and job.path.name == "Take.wav"
+        job.reply.update(d._transcribe_file(job.path))
+        job.done.set()
+
+    t = threading.Thread(target=controller)
+    t.start()
+    reply = d._handle(f"transcribe {path}")
+    t.join()
+    assert reply["ok"] and reply["text"] == "Check the copy doc"
+
+
+def test_transcribe_reports_unreadable_audio_and_engine_failure(tmp_path, monkeypatch):
+    d = _file_daemon(tmp_path, monkeypatch)
+    junk = tmp_path / "junk.wav"
+    junk.write_bytes(b"not audio")
+    assert d._transcribe_file(junk)["ok"] is False
+
+    class Boom(_FakeEngine):
+        def transcribe(self, audio, rate=16_000):
+            raise ASRError("decode failed: boom")
+
+    d.engine = Boom()
+    out = d._transcribe_file(_wav(tmp_path / "t.wav"))
+    assert out == {"ok": False, "error": "decode failed: boom"}
+
+
+def test_record_marks_the_source(tmp_path):
+    p = tmp_path / "takes.jsonl"
+    record("a", "a", 1.0, 5, "file", path=p, source="file")
+    record("b", "b", 1.0, 5, "manual", path=p)
+    lines = [json.loads(x) for x in p.read_text().splitlines()]
+    assert lines[0]["source"] == "file" and "source" not in lines[1]

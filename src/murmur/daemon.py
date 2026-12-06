@@ -26,7 +26,7 @@ from pathlib import Path
 
 from .asr import ASRError, ParakeetEngine
 from .capture import Recorder
-from .config import Config, SOCKET_PATH
+from .config import Config, SOCKET_PATH, runtime_dir
 from .inject import InjectionError, inject
 from .history import record
 from .postprocess import clean, compile_replacements
@@ -43,6 +43,23 @@ class Status:
     last_stopped_by: str = ""
     last_error: str = ""
     takes: int = 0
+
+
+# The largest file `transcribe` will read. Five minutes of 16 kHz 16-bit mono
+# is under 10 MB.
+MAX_FILE_BYTES = 16 * 1024 * 1024
+# How long a socket caller waits for its decode.
+FILE_DECODE_TIMEOUT_S = 30.0
+
+
+@dataclass
+class FileJob:
+    """A request to decode an audio file, handed from the socket thread to the
+    controller. The socket thread waits on `done`."""
+
+    path: Path
+    done: threading.Event
+    reply: dict
 
 
 def log(msg: str) -> None:
@@ -62,7 +79,7 @@ class Daemon:
             max_seconds=cfg.max_seconds,
             no_speech_timeout=cfg.no_speech_timeout,
         )
-        self._commands: queue.Queue[str] = queue.Queue()
+        self._commands: queue.Queue[str | FileJob] = queue.Queue()
         # Set when the current take was started by `dry`: transcribe and report,
         # but do not inject. Only ever touched by the controller thread.
         self._dry = False
@@ -124,7 +141,10 @@ class Daemon:
                     self._finish_take()
                 continue
 
-            if cmd == "toggle":
+            if isinstance(cmd, FileJob):
+                cmd.reply.update(self._transcribe_file(cmd.path))
+                cmd.done.set()
+            elif cmd == "toggle":
                 self._begin_take() if self.status().state == "idle" else self._finish_take()
             elif cmd == "dry" and self.status().state == "idle":
                 self._begin_take(dry=True)
@@ -205,6 +225,67 @@ class Daemon:
             f"(stopped by {take.stopped_by}){shown}"
         )
 
+    # -- files -------------------------------------------------------------
+
+    def _check_file(self, raw_path: str) -> Path:
+        """The file a `transcribe` request may read, or ValueError.
+
+        Only a regular file the user owns, inside the runtime directory. The
+        socket is owner-only already; this keeps a confused caller from
+        pointing the daemon at an arbitrary path.
+        """
+        if not raw_path or not os.path.isabs(raw_path):
+            raise ValueError("path must be absolute")
+        real = Path(os.path.realpath(raw_path))
+        root = Path(os.path.realpath(runtime_dir()))
+        if root not in real.parents:
+            raise ValueError(f"path must be inside {root}")
+        try:
+            st = os.stat(real)
+        except OSError as exc:
+            raise ValueError(f"cannot read file: {exc.strerror}") from exc
+        import stat as _stat
+
+        if not _stat.S_ISREG(st.st_mode):
+            raise ValueError("not a regular file")
+        if st.st_uid != os.getuid():
+            raise ValueError("file is not owned by this user")
+        if st.st_size > MAX_FILE_BYTES:
+            raise ValueError("file is too large")
+        return real
+
+    def _transcribe_file(self, path: Path) -> dict:
+        """Decode an audio file with the resident engine and clean the text.
+        Controller thread only. Never injects and never touches the recorder,
+        so it is safe while a desktop take is recording."""
+        if not self.engine.loaded:
+            return {"ok": False, "error": "model not loaded"}
+        try:
+            import soundfile as sf
+
+            audio, rate = sf.read(str(path), dtype="float32", always_2d=True)
+        except Exception as exc:
+            return {"ok": False, "error": f"cannot read audio: {exc}"}
+        audio = audio.mean(axis=1)
+        seconds = len(audio) / rate if rate else 0.0
+        if seconds <= 0:
+            return {"ok": True, "text": "", "audio_s": 0.0, "latency_ms": 0}
+
+        t0 = time.perf_counter()
+        try:
+            raw = self.engine.transcribe(audio, rate)
+        except ASRError as exc:
+            log(f"file transcribe failed: {exc}")
+            return {"ok": False, "error": str(exc)}
+        text = clean(raw, self.cfg.strip_fillers, self._replacements)
+        latency = int((time.perf_counter() - t0) * 1000)
+
+        if self.cfg.transcript_log:
+            record(raw, text, seconds, latency, "file", source="file")
+        shown = f" -> {text[:70]!r}" if self.cfg.log_text else ""
+        log(f"file: {seconds:.1f}s audio -> {latency} ms{shown}")
+        return {"ok": True, "text": text, "audio_s": round(seconds, 2), "latency_ms": latency}
+
     # -- socket ------------------------------------------------------------
 
     def _serve(self) -> None:
@@ -236,7 +317,19 @@ class Daemon:
         self.socket_path.unlink(missing_ok=True)
 
     def _handle(self, raw: str) -> dict:
-        cmd = (raw or "").strip().lower()
+        raw = (raw or "").strip()
+        if raw.lower().startswith("transcribe "):
+            # The path keeps its case; everything else is lowercased below.
+            try:
+                path = self._check_file(raw[len("transcribe "):].strip())
+            except ValueError as exc:
+                return {"ok": False, "error": str(exc)}
+            job = FileJob(path, threading.Event(), {})
+            self._commands.put(job)
+            if not job.done.wait(FILE_DECODE_TIMEOUT_S):
+                return {"ok": False, "error": "timed out waiting for the decode"}
+            return job.reply
+        cmd = raw.lower()
         if cmd == "status":
             return {"ok": True, **asdict(self.status())}
         if cmd in ("toggle", "dry", "start", "stop", "quit"):
@@ -272,6 +365,8 @@ class Daemon:
 
 def send(command: str, socket_path: Path = SOCKET_PATH, timeout: float = 5.0) -> dict:
     """Client side: one command, one reply."""
+    if command.startswith("transcribe "):
+        timeout = max(timeout, FILE_DECODE_TIMEOUT_S + 5.0)
     if not socket_path.exists():
         return {"ok": False, "error": "daemon not running"}
     try:
@@ -279,6 +374,12 @@ def send(command: str, socket_path: Path = SOCKET_PATH, timeout: float = 5.0) ->
             sock.settimeout(timeout)
             sock.connect(str(socket_path))
             sock.sendall(command.encode())
-            return json.loads(sock.recv(8192).decode() or "{}")
+            buf = b""
+            while not buf.endswith(b"\n"):
+                chunk = sock.recv(65536)
+                if not chunk:
+                    break
+                buf += chunk
+            return json.loads(buf.decode() or "{}")
     except (OSError, json.JSONDecodeError) as exc:
         return {"ok": False, "error": str(exc)}

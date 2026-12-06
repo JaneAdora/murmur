@@ -32,6 +32,7 @@ def record(
     latency_ms: int,
     stopped_by: str,
     path: Path | None = None,
+    source: str = "",
 ) -> None:
     """Append one take. Never raises: losing a log line must not cost a take."""
     path = path or default_path()
@@ -40,6 +41,8 @@ def record(
         "audio_s": round(audio_s, 2),
         "latency_ms": latency_ms,
         "stopped_by": stopped_by,
+        # Set for takes that did not come from the desktop microphone.
+        **({"source": source} if source else {}),
         "raw": raw,
         # Only recorded when post-processing actually changed something, so
         # the diff between the two is easy to grep for.

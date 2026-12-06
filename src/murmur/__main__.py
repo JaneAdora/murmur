@@ -4,6 +4,8 @@
     murmur toggle     start/stop a take - bind this to a COSMIC shortcut
     murmur start      begin a take
     murmur stop       end a take and transcribe
+    murmur transcribe FILE   decode an audio file in the runtime directory
+                      with the resident model and print the text
     murmur status     what the daemon is doing, plus last-take timings
     murmur doctor     check audio, injection, GPU and daemon health
 """
@@ -103,12 +105,25 @@ def main(argv: list[str] | None = None) -> int:
     for name in ("toggle", "dry", "start", "stop", "status", "quit"):
         sub.add_parser(name, help=f"send {name} to the daemon")
     sub.add_parser("doctor", help="check the setup")
+    tr = sub.add_parser("transcribe", help="decode an audio file with the resident model")
+    tr.add_argument("file")
 
     args = parser.parse_args(argv)
     if args.cmd == "daemon":
         return cmd_daemon(args)
     if args.cmd == "doctor":
         return cmd_doctor(args)
+    if args.cmd == "transcribe":
+        import os
+
+        reply = send(f"transcribe {os.path.abspath(args.file)}")
+        if args.json:
+            print(json.dumps(reply))
+        elif reply.get("ok"):
+            print(reply.get("text", ""))
+        else:
+            print(f"murmur: {reply.get('error', 'failed')}", file=sys.stderr)
+        return 0 if reply.get("ok") else 1
     args.command = args.cmd
     return cmd_send(args)
 
